@@ -16,6 +16,10 @@ const fs = require('fs');
 // statSync 和一片 sips 后面，实测能等十几秒。拆开后主进程只剩窗口 + pty + IPC。
 process.env.FANBOX_NO_OPEN = '1';
 const PORT = Number(process.env.FANBOX_PORT) || 4567;
+// Chromium 的 HTTP 磁盘缓存封顶 64MB。界面里的图全来自本机后端，缩略图本身已经缓存在 ~/.fanbox/thumbs，
+// 再进一遍浏览器缓存是同一批字节存两份（2026-12-11 真机 331MB）；从本机重读一张缩略图不到 1ms
+const HTTP_CACHE_MAX = 64 * 1024 * 1024;
+app.commandLine.appendSwitch('disk-cache-size', String(HTTP_CACHE_MAX));
 
 // node-pty 是原生模块，需 electron-rebuild 编译过；未就绪时终端能力降级但 app 仍可用
 let pty = null;
@@ -32,6 +36,7 @@ let win = null;
 // FANBOX_AGENT_TOKEN 环境变量可覆盖，供本地开发/自动化测试注入已知 token。
 const crypto = require('crypto');
 const AGENT_TOKEN = process.env.FANBOX_AGENT_TOKEN || crypto.randomBytes(24).toString('hex');
+const { TailBuf } = require('../lib/tail-buf');
 const termBufs = new Map();    // id -> 去 ANSI 滚动缓冲（~200KB），/api/agent/read 的数据源
 const termLastOut = new Map(); // id -> 最近输出时间戳，wait 的 idle 判定
 const termWaiters = new Map(); // id -> Set<fn(text)>，wait 的增量输出订阅
@@ -254,6 +259,12 @@ app.whenReady().then(() => {
   setInterval(settleAgentStates, 30000);
   setInterval(waitingWatch, 30000);
   setInterval(autoResumeTick, 20000);
+  setTimeout(recCompressSweep, 30000).unref(); // 补压上次留下的录像：等启动和会话恢复忙完再动磁盘
+  setInterval(recCompressSweep, 6 * 3600 * 1000).unref(); // 一开好几天：启动时跳过的（一小时内刚写过）之后再补
+  // 旧版攒下的超额 HTTP 缓存清一次（只是浏览器缓存，不碰 Cookie、localStorage 等登录和设置）
+  setTimeout(() => {
+    session.defaultSession.getCacheSize().then((n) => { if (n > HTTP_CACHE_MAX * 2) return session.defaultSession.clearCache(); }).catch(() => {});
+  }, 60000).unref();
   buildMenu();
   try {
     const m = Menu.getApplicationMenu();
@@ -873,21 +884,91 @@ app.on('will-quit', () => {
 const recorders = new Map(); // id -> { stream, start, path }
 const REC_DIR = () => path.join(app.getPath('userData'), 'recordings');
 function recEnabled() { return process.env.FANBOX_NO_RECORD !== '1'; }
-// 常开录制不能让磁盘无限涨：保留最近 60 个 / 总量 800MB，超了从最旧删起（正在录的跳过）
+const isRecFile = (n) => n.endsWith('.cast') || n.endsWith('.cast.gz');
+// 常开录制不能让磁盘无限涨：保留最近 200 段 / 总量 300MB，超了从最旧删起（正在录的跳过）。
+// 录完的都压成 .cast.gz（实测约 1/12），300MB 压缩后能装下的比从前 800MB 未压缩的多得多
 function recPrune() {
   try {
     const dir = REC_DIR();
     if (!fs.existsSync(dir)) return;
     const live = new Set([...recorders.values()].map((r) => r.path));
-    const files = fs.readdirSync(dir).filter((n) => n.endsWith('.cast'))
+    const files = fs.readdirSync(dir).filter(isRecFile)
       .map((n) => path.join(dir, n)).filter((f) => !live.has(f))
       .map((f) => { try { return { f, st: fs.statSync(f) }; } catch { return null; } }).filter(Boolean)
       .sort((a, b) => a.st.mtimeMs - b.st.mtimeMs); // 旧→新
-    const MAX_FILES = 60, MAX_BYTES = 800 * 1024 * 1024;
+    const MAX_FILES = 200, MAX_BYTES = 300 * 1024 * 1024;
     let total = files.reduce((s, x) => s + x.st.size, 0), count = files.length;
     for (const x of files) {
       if (count <= MAX_FILES && total <= MAX_BYTES) break;
-      try { fs.rmSync(x.f, { force: true }); total -= x.st.size; count--; } catch { /* */ }
+      try { fs.rmSync(x.f, { force: true }); total -= x.st.size; count--; recMetaDrop(path.basename(x.f)); } catch { /* */ }
+    }
+  } catch { /* */ }
+}
+// 录完的录像压成 .cast.gz：终端字节流重复度极高，2026-12-11 真机 66 段 830MB，实测压到 8%–9%（约 1/12）。
+// 回放时整段解压读入，体验不变。列表要的头行和时长在压缩前记进 .meta.json，列表不用每次解压。
+// gzip 在 libuv 线程池里跑，不占主进程事件循环；一段一段排队压，不同时抢磁盘
+const zlib = require('zlib');
+const REC_META = () => path.join(REC_DIR(), '.meta.json');
+let recMetaCache = null;
+function recMetaLoad() {
+  if (!recMetaCache) { try { recMetaCache = JSON.parse(fs.readFileSync(REC_META(), 'utf8')) || {}; } catch { recMetaCache = {}; } }
+  return recMetaCache;
+}
+function recMetaSave() {
+  try { const tmp = REC_META() + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(recMetaLoad())); fs.renameSync(tmp, REC_META()); } catch { /* */ }
+}
+function recMetaDrop(name) { const m = recMetaLoad(); if (m[name]) { delete m[name]; recMetaSave(); } }
+let recGzQueue = Promise.resolve();
+function recCompress(file) {
+  recGzQueue = recGzQueue.then(() => new Promise((resolve) => {
+    let st; try { st = fs.statSync(file); } catch { return resolve(); }
+    const gz = file + '.gz', tmp = gz + '.tmp', name = path.basename(gz);
+    const meta = { head: readFirstLine(file), duration: readLastEventTime(file, st.size), rawSize: st.size };
+    require('stream').pipeline(fs.createReadStream(file), zlib.createGzip(), fs.createWriteStream(tmp), (err) => {
+      try {
+        // 失败，或压的过程中这段被用户删掉了：不留半截、不复活
+        if (err || !fs.existsSync(file)) { fs.rmSync(tmp, { force: true }); return; }
+        fs.renameSync(tmp, gz);
+        fs.utimesSync(gz, st.atime, st.mtime); // 保住原时间：裁剪按它排新旧
+        recMetaLoad()[name] = meta; recMetaSave();
+        fs.rmSync(file, { force: true });
+      } catch { /* 压缩失败原文件还在，下次启动再试 */ }
+      finally { resolve(); }
+    });
+  }));
+  return recGzQueue;
+}
+// 旧版压缩过、没记头信息的 .cast.gz：解压一次补上
+async function recMetaFill(gz) {
+  const buf = await require('util').promisify(zlib.gunzip)(await fs.promises.readFile(gz));
+  // 只把头尾几 KB 转成字符串：整段几十 MB 转一遍会在主进程里卡一下
+  const head = buf.subarray(0, 65536).toString('utf8');
+  const nl = head.indexOf('\n');
+  let duration = 0;
+  for (const line of buf.subarray(Math.max(0, buf.length - 8192)).toString('utf8').split('\n').reverse()) {
+    try { const v = JSON.parse(line); if (Array.isArray(v) && typeof v[0] === 'number') { duration = v[0]; break; } } catch { /* 截断行 */ }
+  }
+  const meta = { head: nl >= 0 ? head.slice(0, nl) : head, duration, rawSize: buf.length };
+  recMetaLoad()[path.basename(gz)] = meta; recMetaSave();
+  return meta;
+}
+// 启动后补压：上次运行留下没压的（崩溃、旧版本）。一小时内还在写的不碰（防另一个 FanBox 实例正在录）
+function recCompressSweep() {
+  try {
+    const dir = REC_DIR();
+    if (!fs.existsSync(dir)) return;
+    const live = new Set([...recorders.values()].map((r) => r.path));
+    for (const n of fs.readdirSync(dir)) {
+      const f = path.join(dir, n);
+      try {
+        const old = Date.now() - fs.statSync(f).mtimeMs > 3600000;
+        if (n.endsWith('.cast.gz.tmp') && old) fs.rmSync(f, { force: true }); // 退出时压到一半留下的
+        else if (n.endsWith('.cast') && !live.has(f) && old) recCompress(f);
+      } catch { /* */ }
+    }
+    const meta = recMetaLoad();
+    for (const n of fs.readdirSync(dir)) {
+      if (n.endsWith('.cast.gz') && !meta[n]) recGzQueue = recGzQueue.then(() => recMetaFill(path.join(dir, n)).catch(() => {}));
     }
   } catch { /* */ }
 }
@@ -921,7 +1002,7 @@ function recStop(id) {
   const r = recorders.get(id);
   if (!r) return;
   recorders.delete(id);
-  try { r.stream.end(); } catch { /* */ }
+  try { r.stream.end(() => recCompress(r.path)); } catch { /* */ }
 }
 
 // ---------- 终端 IPC（node-pty）----------
@@ -954,22 +1035,37 @@ ipcMain.handle('pty:spawn', (e, { id, cwd, cols, rows, theme }) => {
   terminals.set(id, p);
   refreshLidGuard(); // 开关开着时，第一个终端起来即生效
   recStart(id, { cols, rows, cwd: startCwd, theme });
-  p.onData((data) => {
+  // 发给界面的输出攒 5ms 合成一条（VS Code 终端同款节奏）：claude 刷屏时一秒上百个小块，
+  // 每块一条 IPC 是主进程和渲染层两头的固定开销；5ms 打字回显感觉不到
+  const tail = new TailBuf(4000), buf = new TailBuf(200000);
+  termTails.set(id, tail); // 留最后 ~4KB，给微信 agent 看「最近输出」
+  termBufs.set(id, buf);   // 大缓冲给 /api/agent/read
+  let pend = '', pendTimer = null;
+  const flushOut = () => {
+    clearTimeout(pendTimer); pendTimer = null;
+    if (!pend) return;
+    const data = pend; pend = '';
     if (win && !win.isDestroyed()) win.webContents.send('pty:data', { id, data });
+  };
+  p.onData((data) => {
+    pend += data;
+    if (!pendTimer) pendTimer = setTimeout(flushOut, 5);
     // 开关开着但还没生效 → 有输出说明可能刚开工，尽快结算电源守卫（1s 去抖）
     if (lidIntent && !lidActive && !lidPoke) lidPoke = setTimeout(() => { lidPoke = null; refreshLidGuard(); }, 1000);
     recEvent(id, 'o', data);
     const stripped = data.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][AB0]|\r/g, '');
-    termTails.set(id, ((termTails.get(id) || '') + stripped).slice(-4000)); // 留最后 ~4KB，给微信 agent 看「最近输出」
-    termBufs.set(id, ((termBufs.get(id) || '') + stripped).slice(-200000)); // 大缓冲给 /api/agent/read
+    tail.push(stripped);
+    buf.push(stripped);
     termLastOut.set(id, Date.now());
     const ws = termWaiters.get(id);
     if (ws) for (const fn of ws) { try { fn(stripped); } catch { /* 单个 waiter 异常不连累别人 */ } }
   });
   p.onExit(({ exitCode }) => {
-    terminals.delete(id);
-    termTails.delete(id);
-    termBufs.delete(id);
+    flushOut(); // 最后一截输出先送到，再报退出
+    // 同一个 id 可能已经重开（respawn）：只摘自己这一轮的缓冲
+    if (terminals.get(id) === p) terminals.delete(id);
+    if (termTails.get(id) === tail) termTails.delete(id);
+    if (termBufs.get(id) === buf) termBufs.delete(id);
     termLastOut.delete(id);
     termFacts.delete(id);
     resumeFacts.delete(id);
@@ -1097,7 +1193,7 @@ async function agentList() {
       id, cwd, name: cwd ? path.basename(cwd) : '', proc,
       busy: f ? f.state === 'working' : !!proc && !BARE_SHELL_RE.test(proc),
       state: f ? f.state : null, hooked: !!f,
-      tail: (termTails.get(id) || '').slice(-500),
+      tail: String(termTails.get(id) || '').slice(-500),
     });
   }
   return { ok: true, terminals: arr };
@@ -1273,7 +1369,7 @@ function waitingWatch() {
     if ((f.state !== 'needs_input' && f.state !== 'needs_permission') || now - f.since < WAIT_NOTIFY_MS) continue;
     const nl = notifyLast.get(id);
     if (nl && nl.at > f.since - 5 * 60000) continue; // 它停下来前后自己已经用 fanbox-notify 说过了
-    wechatBridge.event('term_waiting', `wait:${id}:${f.since}`, { id, name: (f.cwd && path.basename(f.cwd)) || id, state: f.state, minutes: Math.round((now - f.since) / 60000), tail: (termTails.get(id) || '').slice(-600) });
+    wechatBridge.event('term_waiting', `wait:${id}:${f.since}`, { id, name: (f.cwd && path.basename(f.cwd)) || id, state: f.state, minutes: Math.round((now - f.since) / 60000), tail: String(termTails.get(id) || '').slice(-600) });
   }
 }
 // 断线自动续跑：claude 因为断网、休眠、超时、过载停在半路时替人敲「继续」。判据和退避在 lib/auto-resume.js：
@@ -1285,7 +1381,7 @@ function autoResumeTick() {
     const f = termFacts.get(id);
     if (!(f ? f.agent === 'claude' : /^claude/i.test((p && p.process) || ''))) { resumeFacts.delete(id); continue; }
     if (now - (termLastOut.get(id) || 0) < 10000) continue;
-    const { kind, evidence } = autoResume.classify((termBufs.get(id) || '').split('\n').slice(-60).join('\n'));
+    const { kind, evidence } = autoResume.classify(String(termBufs.get(id) || '').split('\n').slice(-60).join('\n'));
     if (kind === 'ok' || kind === 'empty') { resumeFacts.delete(id); continue; }
     let e = resumeFacts.get(id);
     if (!e) resumeFacts.set(id, e = {});
@@ -1304,7 +1400,7 @@ function autoResumeTick() {
 function agentRead(id, lines) {
   if (!terminals.has(id)) return { ok: false, error: 'no such terminal' };
   const n = Math.max(1, Math.min(2000, lines || 200));
-  return { ok: true, id, text: (termBufs.get(id) || '').split('\n').slice(-n).join('\n') };
+  return { ok: true, id, text: String(termBufs.get(id) || '').split('\n').slice(-n).join('\n') };
 }
 function agentSend(id, text, opts = {}) {
   const p = terminals.get(id);
@@ -1384,33 +1480,77 @@ function agentKill(id) {
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 }
 // server.js 在子进程里经 RPC 桥调这组能力（见 startBackendServer）；token 走 fork env
-const agentImpl = { list: agentList, read: agentRead, send: agentSend, create: agentCreate, wait: agentWait, kill: agentKill, event: agentEvent, relay: agentRelay, notify: agentNotify };
+// 内存体检（2026-12-11，只读）：每个进程的物理占用（footprint，即活动监视器里那个数，含 GPU 显存；RSS 会被压缩和换页骗）
+// ＋渲染层里可能越攒越多的东西。长时间运行后内存高时一条命令取证：curl -H "x-fanbox-token: $FANBOX_CTL_TOKEN" "$FANBOX_CTL/mem"
+function footprintMB(pid) {
+  return new Promise((resolve) => {
+    require('child_process').execFile('footprint', ['-p', String(pid)], { timeout: 15000 }, (err, out) => {
+      if (err || !out) return resolve(null);
+      const m = out.match(/Footprint:\s+([\d.]+)\s*(KB|MB|GB|B)\b/);
+      const parts = {};
+      // 明细行：Dirty  Clean  Reclaimable  Regions  Category，列之间至少两个空格
+      // Chromium 渲染进程里 tag 16 = V8 堆、tag 14 = PartitionAlloc（DOM/字符串/ArrayBuffer）、tag 15 = 其它 Chromium 分配
+      for (const line of out.split('\n')) {
+        const cols = line.trim().split(/\s{2,}/);
+        const d = cols[0] && cols[0].match(/^([\d.]+)\s*(KB|MB|GB|B)$/);
+        const cat = cols[cols.length - 1];
+        if (d && cols.length >= 5 && /tag 1[456]|IOSurface|graphics|MALLOC/.test(cat)) parts[cat] = Math.round(Number(d[1]) * { B: 1 / 1048576, KB: 1 / 1024, MB: 1, GB: 1024 }[d[2]]);
+      }
+      resolve({ mb: m ? Math.round(Number(m[1]) * { B: 1 / 1048576, KB: 1 / 1024, MB: 1, GB: 1024 }[m[2]]) : null, parts });
+    });
+  });
+}
+async function agentMem() {
+  const procs = await Promise.all(app.getAppMetrics().map(async (m) => ({ pid: m.pid, type: m.type, name: m.name || m.serviceName || '', rssMB: Math.round(m.memory.workingSetSize / 1024), footprint: await footprintMB(m.pid) })));
+  let page = null;
+  if (win && !win.isDestroyed()) {
+    page = await win.webContents.executeJavaScript(`(() => {
+      const s = (typeof term !== 'undefined' && term.sessions) || [];
+      return {
+        jsHeapMB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null,
+        jsHeapTotalMB: performance.memory ? Math.round(performance.memory.totalJSHeapSize / 1048576) : null,
+        domNodes: document.getElementsByTagName('*').length,
+        imgs: document.images.length, canvases: document.getElementsByTagName('canvas').length,
+        terminals: s.map((x) => ({ id: x.id, dead: !!x.dead, webgl: !!x.webgl, lines: x.xterm.buffer.active.length, cols: x.xterm.cols })),
+        entries: (typeof state !== 'undefined' && state.entries) ? state.entries.length : null,
+        changeTimeline: (typeof state !== 'undefined' && state.changeTimeline) ? state.changeTimeline.length : null,
+        monaco: !!window.monaco, milkdown: !!window.MilkdownCrepe || !!window.milkdown,
+      };
+    })()`, true).catch((e) => ({ error: String(e && e.message || e) }));
+  }
+  const total = procs.reduce((a, p) => a + ((p.footprint && p.footprint.mb) || 0), 0);
+  return { ok: true, at: new Date().toISOString(), uptimeMin: Math.round(process.uptime() / 60), totalMB: total, procs, page };
+}
+const agentImpl = { list: agentList, read: agentRead, send: agentSend, create: agentCreate, wait: agentWait, kill: agentKill, event: agentEvent, relay: agentRelay, notify: agentNotify, mem: agentMem };
 
 // ---------- 录制文件管理 IPC ----------
 // 列表：读每个 .cast 的头行拿元信息 + 文件大小/时长（末事件时间），按新→旧。失败的文件跳过不报错。
-ipcMain.handle('rec:list', () => {
+ipcMain.handle('rec:list', async () => {
   try {
     const dir = REC_DIR();
     if (!fs.existsSync(dir)) return { ok: true, items: [] };
     const live = new Set([...recorders.values()].map((r) => r.path));
+    const metas = recMetaLoad();
     const items = [];
     for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith('.cast')) continue;
+      if (!isRecFile(name)) continue;
       const full = path.join(dir, name);
       try {
         const st = fs.statSync(full);
         if (!st.isFile()) continue;
+        // 压缩过的：头行和时长从 .meta.json 取（旧版留下的没记过，解压一次补上）
+        const z = name.endsWith('.gz') ? (metas[name] || await recMetaFill(full)) : null;
         // 「打开但没干活」的空终端会留下几百字节的壳（提示符+括号粘贴开关），是噪音：
         // 非正在录且体量过小的直接不进列表，省得满屏空录像
-        if (st.size < 700 && !live.has(full)) continue;
-        const head = readFirstLine(full);
+        if ((z ? z.rawSize : st.size) < 700 && !live.has(full)) continue;
+        const head = z ? z.head : readFirstLine(full);
         const meta = head ? JSON.parse(head) : {};
         items.push({
           name, path: full, size: st.size, mtime: st.mtimeMs,
           width: meta.width || 80, height: meta.height || 24,
           cwd: (meta.fanbox && meta.fanbox.cwd) || '',
           startedAt: (meta.fanbox && meta.fanbox.startedAt) || (meta.timestamp ? meta.timestamp * 1000 : st.birthtimeMs),
-          duration: readLastEventTime(full, st.size), // 原始时长（末事件时间），列表里给用户选片参考
+          duration: z ? z.duration : readLastEventTime(full, st.size), // 原始时长（末事件时间），列表里给用户选片参考
           recording: live.has(full), // 还在录的会话
         });
       } catch { /* 损坏的文件跳过 */ }
@@ -1419,16 +1559,22 @@ ipcMain.handle('rec:list', () => {
     return { ok: true, items };
   } catch (err) { return { ok: false, error: err.message, items: [] }; }
 });
-ipcMain.handle('rec:read', (e, { path: p }) => {
+ipcMain.handle('rec:read', async (e, { path: p }) => {
   try {
     if (!isInRecDir(p)) return { ok: false, error: '非录制目录' };
-    return { ok: true, text: fs.readFileSync(p, 'utf8') };
+    // 列表拿到的路径可能刚被压缩（录完那一刻）：原路径没了就读 .gz
+    if (!p.endsWith('.gz') && !fs.existsSync(p) && fs.existsSync(p + '.gz')) p += '.gz';
+    const buf = await fs.promises.readFile(p);
+    const text = p.endsWith('.gz') ? (await require('util').promisify(zlib.gunzip)(buf)).toString('utf8') : buf.toString('utf8');
+    return { ok: true, text };
   } catch (err) { return { ok: false, error: err.message }; }
 });
 ipcMain.handle('rec:delete', (e, { path: p }) => {
   try {
     if (!isInRecDir(p)) return { ok: false, error: '非录制目录' };
     fs.rmSync(p, { force: true });
+    if (!p.endsWith('.gz')) fs.rmSync(p + '.gz', { force: true }); // 列表之后刚被压缩的
+    recMetaDrop(path.basename(p.endsWith('.gz') ? p : p + '.gz'));
     return { ok: true };
   } catch (err) { return { ok: false, error: err.message }; }
 });
@@ -1577,7 +1723,7 @@ function ensureWechat() {
         const proc = (p && p.process) || '';
         const cwd = await termCwdByPid(p && p.pid);
         const busy = !!proc && !/^-?(zsh|bash|sh|fish|login)$/i.test(proc); // 前台不是裸 shell = 正跑着东西
-        arr.push({ id, cwd, name: cwd ? path.basename(cwd) : '', proc, busy, tail: termTails.get(id) || '' });
+        arr.push({ id, cwd, name: cwd ? path.basename(cwd) : '', proc, busy, tail: String(termTails.get(id) || '') });
       }
       return arr;
     },

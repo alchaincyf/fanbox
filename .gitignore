@@ -23,6 +23,7 @@ build/*
 
 # 验证脚本的截图产物（可复跑重生成，不入库）
 experiments/bugfix-202606/shots/
+experiments/snap-202611/sandbox/
 
 # 本地回归验证截图
 tests/artifacts/

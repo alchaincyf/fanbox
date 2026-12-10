@@ -474,7 +474,8 @@ kbd {
   animation: areaRipple 1.1s cubic-bezier(0.2, 0.7, 0.3, 1) forwards;
 }
 @keyframes areaRipple { 0% { transform: scale(0.5); opacity: 0.45; } 100% { transform: scale(26); opacity: 0; } }
-.term-awaiting { animation: termAwait 1.8s ease-in-out infinite; }
+/* 2026-12-11 省电：循环动效只在状态出现时动约 3 秒，然后停在静止状态。无限循环会让窗口按 120Hz 不停重画（实测有 agent 在干活时 120 帧/秒，静止时不到 2 帧） */
+.term-awaiting { box-shadow: inset 0 0 0 2px var(--accent); animation: termAwait 1.8s ease-in-out 2; }
 @keyframes termAwait {
   0%, 100% { box-shadow: inset 0 0 0 1px transparent; }
   50% { box-shadow: inset 0 0 0 2px var(--accent), inset 0 0 22px color-mix(in srgb, var(--accent) 30%, transparent); }
@@ -498,7 +499,7 @@ kbd {
 .follow-narration { display: flex; align-items: center; gap: 7px; padding: 6px 16px; font-size: 11.5px; color: var(--text-dim); background: var(--bg-2); border-top: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .follow-narration.hidden { display: none; }
 .follow-narration .fn-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--text-faint); }
-.follow-narration .fn-dot.live { background: var(--accent); animation: livePulse 1.1s ease-in-out infinite; }
+.follow-narration .fn-dot.live { background: var(--accent); animation: livePulse 1.1s ease-in-out 3; }
 .follow-narration .fn-sep { color: var(--text-faint); margin: 0 1px; }
 .follow-narration .fn-term { color: var(--accent); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .preview-body { flex: 1; overflow: auto; padding: 16px; }
@@ -992,7 +993,7 @@ kbd {
 .wx-bar { position: relative; height: 46px; flex: 0 0 auto; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); background: var(--bg-2); }
 .wx-dot { width: 7px; height: 7px; border-radius: 50%; background: #07C160; box-shadow: 0 0 0 3px rgba(7,193,96,.14); flex: 0 0 7px; }
 .wx-dot.off { background: var(--text-dim); box-shadow: none; opacity: .55; }
-.wx-dot.checking { background: #e0a52e; box-shadow: 0 0 0 3px rgba(224,165,46,.16); animation: wxPulse 1s ease-in-out infinite; }
+.wx-dot.checking { background: #e0a52e; box-shadow: 0 0 0 3px rgba(224,165,46,.16); animation: wxPulse 1s ease-in-out 3; }
 .wx-dot.bad { background: #e5484d; box-shadow: 0 0 0 3px rgba(229,72,77,.16); }
 @keyframes wxPulse { 50% { opacity: .35; } }
 .wx-name { font-size: 14px; font-weight: 600; color: var(--text); }
@@ -1165,7 +1166,7 @@ kbd {
 .term-tab .tab-x:hover { opacity: 1; color: var(--accent); }
 /* agent 态势小圆点：运行中(绿/呼吸) · 空闲(灰) · 已退出(红) */
 .term-tab .tab-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-dim); }
-.term-tab .tab-dot.busy { background: var(--green, #3fb950); animation: tabpulse 1.1s ease-in-out infinite; }
+.term-tab .tab-dot.busy { background: var(--green, #3fb950); animation: tabpulse 1.1s ease-in-out 3; }
 .term-tab .tab-dot.idle { background: var(--text-dim); opacity: 0.5; }
 .term-tab .tab-dot.dead { background: var(--accent); }
 .term-tab.unread:not(.active) { color: var(--text); }
@@ -1256,7 +1257,7 @@ kbd {
 
 /* ---------- 文件跟随：实时徽标 + 代码流动 + html 双缓冲 ---------- */
 .live-badge { display: inline-flex; align-items: center; gap: 5px; margin-right: 8px; padding: 1px 7px; border-radius: 99px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; color: var(--accent); background: var(--accent-soft); flex-shrink: 0; }
-.live-badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: livePulse 1.1s ease-in-out infinite; }
+.live-badge i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: livePulse 1.1s ease-in-out 3; }
 @keyframes livePulse { 50% { opacity: 0.2; transform: scale(0.7); } }
 /* 产物徽标：已生成 = 静止的实心点，不跳动（区别于实时跟随的脉冲） */
 .live-badge.done { color: var(--text-dim); background: var(--bg-2); }
@@ -1320,7 +1321,7 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 /* WOW1 活的仪表盘：发光强度随「热度」(--heat：改得越频繁越亮)，持续轻呼吸；写入瞬间弹一下 + 荡涟漪 */
 .item.changed, .row.changed {
   box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 calc(6px + 26px * var(--heat, 0.4)) color-mix(in srgb, var(--accent) calc(55% * var(--heat, 0.4)), transparent);
-  animation: changedBreath 2.2s ease-in-out infinite;
+  animation: changedBreath 2.2s ease-in-out 1;
 }
 @keyframes changedBreath {
   0%, 100% { box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 calc(5px + 18px * var(--heat, 0.4)) color-mix(in srgb, var(--accent) calc(40% * var(--heat, 0.4)), transparent); }
@@ -1446,7 +1447,7 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 .rp-item.active { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 .rp-item-top { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rp-item-sub { font-size: 10.5px; color: var(--text-faint); margin-top: 2px; font-variant-numeric: tabular-nums; }
-.rp-dot-live { width: 7px; height: 7px; border-radius: 50%; background: #e5484d; flex: none; box-shadow: 0 0 0 0 rgba(229,72,77,0.6); animation: rpLive 1.4s ease-out infinite; }
+.rp-dot-live { width: 7px; height: 7px; border-radius: 50%; background: #e5484d; flex: none; box-shadow: 0 0 0 0 rgba(229,72,77,0.6); animation: rpLive 1.4s ease-out 2; }
 @keyframes rpLive { 0% { box-shadow: 0 0 0 0 rgba(229,72,77,0.5); } 100% { box-shadow: 0 0 0 6px rgba(229,72,77,0); } }
 .rp-item-del { float: right; opacity: 0; color: var(--text-faint); font-size: 12px; padding: 0 3px; }
 .rp-item:hover .rp-item-del { opacity: 1; }
@@ -1480,7 +1481,7 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 .tr-row.active .tr-name { color: var(--text); font-weight: 600; }
 .tr-shape { display: inline-flex; width: 10px; height: 10px; flex: none; }
 .tr-shape svg { display: block; }
-.st-working .tr-shape { color: var(--green); animation: tabpulse 1.1s ease-in-out infinite; }
+.st-working .tr-shape { color: var(--green); animation: tabpulse 1.1s ease-in-out 3; }
 .st-ask .tr-shape { color: var(--accent); }
 .st-input .tr-shape { color: var(--yellow); }
 .st-idle .tr-shape, .st-dead .tr-shape { color: var(--text-faint); }
@@ -1509,3 +1510,7 @@ body { transition: background-color 0.28s ease, color 0.28s ease; }
 .usage-breakdown > div { display: flex; justify-content: space-between; gap: 8px; margin-top: 5px; }
 .usage-breakdown strong { color: var(--accent); }
 .usage-sub { overflow-wrap: anywhere; }
+
+/* 终端里的中文全角标点一律全宽（2026-12-11）：Chromium 123 起默认「标点挤压」(text-spacing-trim)，单独量一个「，」会被压成半宽，
+   xterm 普通渲染按量到的宽度补字间距，结果每个标点多推 0.8 格、行尾被挤出屏幕。关掉挤压后量到的和画出来的一致，逐格对齐 */
+.xterm { text-spacing-trim: space-all; }

@@ -390,7 +390,7 @@ function renderStatusbar() {
   const sb = $('#statusbar'); if (!sb) return;
   if (state.skillsMode || state.recentMode || !state.cwd) { sb.classList.add('hidden'); return; }
   sb.classList.remove('hidden');
-  sb.innerHTML = `<span class="sb-links"><a id="sb-mem" title="这个文件夹里 AI 干过什么：历史会话、改过的文件、一键续上">项目记忆</a><a id="sb-snap" title="agent 每轮开工前的自动存档，可一键回到任意一轮之前">回合存档</a></span>`;
+  sb.innerHTML = `<span class="sb-links"><a id="sb-mem" title="这个文件夹里 AI 干过什么：历史会话、改过的文件、一键续上">项目记忆</a><a id="sb-snap" title="agent 开工前的自动存档（同一项目最多每半小时一份，留 3 天），可一键回到那时">回合存档</a></span>`;
   $('#sb-mem').onclick = () => memoryPanel(state.cwd);
   $('#sb-snap').onclick = () => openRoundPanel(); // 回合存档并进「本回合」面板（存档管理从面板里进）
 }
@@ -2116,7 +2116,7 @@ async function snapshotPanel(dirPath) {
     };
   });
   if (!d.project || !d.snaps.length) {
-    body.innerHTML = usageHtml + '<div class="empty-state">这个文件夹还没有存档<br><br><span class="usage-sub">在内嵌终端里跑 agent 时，每轮开工前会自动存一份，坏了随时能回来</span></div>';
+    body.innerHTML = usageHtml + '<div class="empty-state">这个文件夹还没有存档<br><br><span class="usage-sub">在内嵌终端里跑 agent 时，开工前会自动存一份（同一项目最多每半小时一份，只留 3 天），坏了能回来</span></div>';
     wireClean();
     return;
   }
@@ -3016,8 +3016,8 @@ const agentsPop = {
           <span class="ap-flag" data-flag="${a.id}"></span>
         </label>`).join('')}</div>
       <div class="ap-head ap-sub">终端渲染</div>
-      <label class="ap-row" data-webgl title="长时间中文输出偶发乱码时可关掉：改用兼容渲染（DOM），立即生效，稍慢但稳">
-        <input type="checkbox" ${(() => { try { return localStorage.getItem('fanbox.noWebgl') === '1' ? '' : 'checked'; } catch { return 'checked'; } })()}>
+      <label class="ap-row" data-webgl title="默认关：普通渲染省约 200MB 内存、空闲更省电。打开后终端改由显卡绘制，超大量输出时略快">
+        <input type="checkbox" ${(() => { try { return localStorage.getItem('fanbox.webgl') === '1' ? 'checked' : ''; } catch { return ''; } })()}>
         <span class="ap-name">WebGL 加速渲染</span>
       </label>
       <div class="ap-head ap-sub">提醒</div>
@@ -3070,7 +3070,7 @@ const agentsPop = {
     this.markInstalled(pop);
     this.markSkill(pop);
     const wgCb = pop.querySelector('[data-webgl] input');
-    if (wgCb) wgCb.onchange = () => { term.setWebgl(wgCb.checked); toast(wgCb.checked ? 'WebGL 渲染已开启' : '已切换兼容渲染（修中文乱码）'); };
+    if (wgCb) wgCb.onchange = () => { term.setWebgl(wgCb.checked); toast(wgCb.checked ? 'WebGL 渲染已开启（多占约 200MB 内存）' : '已切回普通渲染（省内存）'); };
     this.markNotify(pop);
     this.markResume(pop);
     this.markRestore(pop);
@@ -3613,7 +3613,7 @@ const player = {
       const el = document.createElement('div');
       el.className = 'rp-item' + (this.current && this.current.path === it.path ? ' active' : '');
       const when = new Date(it.startedAt || it.mtime);
-      const title = (it.cwd ? baseOf(it.cwd) : '') || it.name.replace(/\.cast$/, '');
+      const title = (it.cwd ? baseOf(it.cwd) : '') || it.name.replace(/\.cast(\.gz)?$/, '');
       const dur = it.duration ? fmtDur(it.duration) + ' · ' : '';
       el.innerHTML = `<div class="rp-item-top">${it.recording ? '<span class="rp-dot-live" title="正在录"></span>' : ''}<span>${escapeHtml(title)}</span><span class="rp-item-del" title="删除">✕</span></div>`
         + `<div class="rp-item-sub">${dur}${when.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${fmtSize(it.size)}</div>`;
@@ -3918,6 +3918,7 @@ const term = {
     this.applyDock();
     if (!this.sessions.length) this.newTab();
     else this.fitActive();
+    this.webglVisibility();
     $('#btn-terminal').classList.add('active');
     player.refreshHint(); // 有录像就给回放按钮点红点，提升发现性
     localStorage.setItem('fb_term_open', '1');
@@ -3934,6 +3935,7 @@ const term = {
     $('#main-body').classList.remove('fm-squeezed'); // 终端收起后文件区必须回来
     $('#btn-terminal').classList.remove('active');
     localStorage.setItem('fb_term_open', '0');
+    this.webglVisibility();
   },
   // 标签布局快照：几个标签、各在哪个目录、谁在前台。renderTabs 是所有标签变化的必经之路，在那里落
   persistTabs() {
@@ -4206,7 +4208,7 @@ const term = {
     const FitCtor = window.FitAddon ? (window.FitAddon.FitAddon || window.FitAddon) : null;
     const xterm = new window.Terminal({
       fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--font-term').trim() || 'monospace',
-      fontSize: 13, lineHeight: 1.2, cursorBlink: true, theme: this.theme(), scrollback: 5000,
+      fontSize: 13, lineHeight: 1.2, cursorBlink: false, theme: this.theme(), scrollback: 5000, // 光标不闪：闪烁让窗口每秒重画、空闲也耗电（2026-12-11 实测）
       allowProposedApi: true, // unicode11 宽度 API 需要
       // claude/codex 等 TUI 会开启鼠标上报，鼠标拖拽被程序吃掉 → 默认无法选中文字。
       // 开这个开关后按住 Option 拖拽即可强制选中复制（iTerm/VS Code 终端同款约定）
@@ -4228,19 +4230,10 @@ const term = {
     xterm.open(host);
     // WebGL 渲染加速（大输出/TUI 不掉帧），失败或上下文丢失回退 DOM
     // 诊断开关：控制台跑 fbWebgl(false) 关掉 WebGL（用 DOM renderer）排查 CJK 残影乱码，fbWebgl(true) 恢复，需新开标签生效
-    const webglOff = (() => { try { return localStorage.getItem('fanbox.noWebgl') === '1'; } catch { return false; } })();
-    let wg = null; // 存到 session 上，换肤/字号/resize 时清图集修 CJK 残影乱码（#37/#45）
-    if (!webglOff && !window.__noWebgl && window.WebglAddon) {
-      try {
-        const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
-        wg = new Wg();
-        wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } });
-        xterm.loadAddon(wg);
-        this.watchAtlas(wg);
-      } catch { wg = null; /* 回退默认 DOM renderer */ }
-    }
+    // WebGL 不在这里建：成为前台时由 activate → webglAttach 挂上，后台开的标签一直用 DOM 渲染（不可见时不画）。
+    // webgl 存在 session 上，换肤/字号/resize 时清图集修 CJK 残影乱码（#37/#45）
     if (fit) try { fit.fit(); } catch { /* */ }
-    const sess = { id, xterm, fit, host, webgl: wg, dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
+    const sess = { id, xterm, fit, host, webgl: null, dead: false, status: 'idle', unread: false, startDir, title: baseOf(startDir || '') || 'shell' };
     this.sessions.push(sess);
     if (background && this.sessions.some((x) => x.id === this.active)) host.classList.remove('show'); // 已有前台标签：新标签留在后台
     else this.activate(id, { focus: !background }); // 首个标签总得有人当前台，但后台开的不拿焦点
@@ -4476,8 +4469,16 @@ const term = {
     else sess.cwd = r.cwd || sess.startDir;
   },
   activate(id, { focus = true } = {}) {
+    const prev = this.sessions.find((x) => x.id === this.active);
+    if (prev && prev.id !== id) prev._hiddenAt = Date.now();
     this.active = id;
     this.sessions.forEach((s) => s.host.classList.toggle('show', s.id === id));
+    this._seen = (this._seen || []).filter((x) => x !== id && this.sessions.some((s) => s.id === x)).concat(id);
+    const shown = this.sessions.find((x) => x.id === id);
+    if (shown && this.visible()) this.webglAttach(shown); // 先可见再挂：WebGL 要量画布尺寸；面板收着时等打开再挂
+    this.webglTrim();
+    clearTimeout(this._trimT); // 来回切标签时不回收（反复建/拆上下文 GPU 进程来不及还显存，反而更占），停手一分钟后再收
+    this._trimT = setTimeout(() => this.webglTrim(), this.webglGraceMs + 5000);
     const cur = this.sessions.find((x) => x.id === id);
     if (cur) cur.unread = false; // 切到该标签即清未读
     this.renderTabs();
@@ -4506,6 +4507,55 @@ const term = {
     const s = this.sessions.find((x) => x.id === this.active);
     if (!s || !s.fit) return;
     requestAnimationFrame(() => { try { s.fit.fit(); } catch { /* */ } });
+  },
+  // WebGL 只给正看着的、最近看过的 2 个、和一分钟内看过的活着的标签留着（2026-12-11）。一次只看得见一个终端，可每个 WebGL 上下文都常驻
+  // 一套按画布大小分配的绘图缓冲（视网膜屏一个几十 MB，记在 GPU 进程上）；真机 5 个标签 GPU 进程 1.7GB。
+  // Chromium 同一页 WebGL 上下文上限 16，超了最老的被强制丢失。后台标签回落 DOM 渲染器：不可见时不画，
+  // 输出照常解析进缓冲，切回来再挂上 WebGL。图集按字体配置共享、前台那个一直持有，重挂不用重新栅格化
+  webglKeep: 2,
+  webglGraceMs: 60000,
+  // 2026-12-11 起默认不用 WebGL：普通渲染修好了中文标点对齐（见 style.css 的 text-spacing-trim），
+  // 省掉显卡那份约 220MB 的固定开销，关掉光标闪烁后空闲耗电也比 WebGL 低。想要的人在设置里打开
+  webglWanted() { try { return localStorage.getItem('fanbox.webgl') === '1'; } catch { return false; } },
+  webglAttach(s) {
+    if (!s || s.webgl || window.__noWebgl || !window.WebglAddon || !this.webglWanted()) return;
+    try {
+      const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
+      const wg = new Wg();
+      wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } if (s.webgl === wg) s.webgl = null; });
+      s.xterm.loadAddon(wg);
+      s.webgl = wg;
+      this.watchAtlas(wg);
+    } catch { s.webgl = null; /* 回退默认 DOM renderer */ }
+  },
+  // 整个终端区看不见（窗口最小化/被挡住、或面板收起）超过 30 秒：连前台那个的 WebGL 也释放——
+  // 只要还有一个 WebGL 上下文，GPU 进程就常驻约 220MB 的固定开销（2026-12-11 实测）。重新看得见时给前台的挂回去。
+  // 延迟 30 秒：来回切程序、收放面板不反复建拆
+  visible() { return !document.hidden && !$('#terminal-panel').classList.contains('hidden'); },
+  webglVisibility() {
+    clearTimeout(this._parkT);
+    if (this.visible()) {
+      const s = this.sessions.find((x) => x.id === this.active);
+      if (s && !s.webgl) { this.webglAttach(s); this.fitActive(); }
+      return;
+    }
+    this._parkT = setTimeout(() => {
+      if (this.visible()) return;
+      this.sessions.forEach((s) => { if (s.webgl) { try { s.webgl.dispose(); } catch { /* */ } s.webgl = null; } });
+    }, 30000);
+  },
+  webglTrim() {
+    const alive = (id) => { const s = this.sessions.find((x) => x.id === id); return s && !s.dead; };
+    const seen = (this._seen || []).filter(alive);
+    const keep = new Set(seen.slice(Math.max(0, seen.length - this.webglKeep))); // 不写 slice(-n)：n 为 0 时会返回整个数组
+    keep.add(this.active); // 正看着的永远留（哪怕进程已退出）
+    const now = Date.now();
+    this.sessions.forEach((s) => {
+      if (!s.webgl || keep.has(s.id)) return;
+      if (!s.dead && now - (s._hiddenAt || 0) < this.webglGraceMs) return; // 刚切走的先留着
+      try { s.webgl.dispose(); } catch { /* */ }
+      s.webgl = null;
+    });
   },
   // WebGL 字形图集保养：大量中文输出会撑满图集触发分页合并，上游 bug 让汉字画成别字碎片
   //（拖拽窗口能复原＝resize 重建了图集）。忙时每 5 分钟、收工时距上次 >60s 主动重建，重画一帧无感。
@@ -4557,11 +4607,11 @@ const term = {
   // 兼容渲染模式：关 WebGL 改用 DOM renderer（无字形图集，从机制上杜绝中文乱码；大输出略慢）。
   // 对所有已开标签立即生效；选择存 localStorage，新标签在创建处同样遵守
   setWebgl(on) {
-    try { if (on) localStorage.removeItem('fanbox.noWebgl'); else localStorage.setItem('fanbox.noWebgl', '1'); } catch { /* */ }
+    try { localStorage.removeItem('fanbox.noWebgl'); if (on) localStorage.setItem('fanbox.webgl', '1'); else localStorage.removeItem('fanbox.webgl'); } catch { /* */ }
     this.sessions.forEach((s) => {
       try {
         if (!on && s.webgl) { s.webgl.dispose(); s.webgl = null; }
-        else if (on && !s.webgl && !window.__noWebgl && window.WebglAddon) {
+        else if (on && s.id === this.active && !s.webgl && !window.__noWebgl && window.WebglAddon) { // 后台标签切过去时再挂
           const Wg = window.WebglAddon.WebglAddon || window.WebglAddon;
           const wg = new Wg();
           wg.onContextLoss(() => { try { wg.dispose(); } catch { /* */ } if (s.webgl === wg) s.webgl = null; });
@@ -4921,6 +4971,7 @@ const roster = {
     term.activate(pick.id);
   },
 };
+document.addEventListener('visibilitychange', () => term.webglVisibility()); // 窗口最小化/被挡住 → 30 秒后释放终端 WebGL
 // 窗口拿回焦点 = 你在看当前标签：「刚完成未看」就算看过了，角标随之减
 window.addEventListener('focus', () => roster.render());
 
@@ -5983,12 +6034,15 @@ function rippleFileArea() {
   r.addEventListener('animationend', () => r.remove(), { once: true });
   setTimeout(() => r.remove(), 1400);
 }
-let _audioCtx = null;
+// 响完 5 秒就关掉音频通道（2026-12-11）：一直开着会让音频服务进程常驻、每秒被唤醒十几次，音频硬件也一直醒着
+let _audioCtx = null, _audioIdle = null;
 function playChime(type) {
   if (state.muted) return;
   try {
     _audioCtx = _audioCtx || new (window.AudioContext || window.webkitAudioContext)();
     const ctx = _audioCtx; const now = ctx.currentTime;
+    clearTimeout(_audioIdle);
+    _audioIdle = setTimeout(() => { if (_audioCtx === ctx) { _audioCtx = null; ctx.close().catch(() => {}); } }, 5000);
     const notes = type === 'done' ? [659.25, 987.77] : [523.25]; // 完成是 E5→B5 上行小叮，其它单音
     notes.forEach((f, i) => {
       const o = ctx.createOscillator(); const g = ctx.createGain();
@@ -6032,6 +6086,7 @@ if (window.fanboxPty) {
       s.dead = true; s.status = 'dead'; s.hooked = false;
       s.xterm.write('\r\n\x1b[90m[进程已退出 — 回车重开，或 ✕ 关闭]\x1b[0m\r\n');
       term.renderTabs();
+      term.webglTrim(); // 已退出的后台标签不再占 WebGL
       term.notify(s, '终端已退出', (s.title || 'shell') + ' 的进程结束了');
     }
   });

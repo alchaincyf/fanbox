@@ -1150,17 +1150,52 @@ async function gitFileDiff(p) {
 // agent 每次开工前静默存档。GIT_DIR 放 ~/.fanbox/snapshots/<hash>/，项目文件夹里不落任何东西，
 // 对用户自己的 git 仓库零干扰；非 git 项目从此也有 diff 基准和「回到上一轮之前」。
 // 每个快照 = commit + tag（tag 保引用，回滚 reset 后历史不丢），tag 滚动裁剪控制磁盘。
+const { snapThin, snapEvict, DAY } = require('./lib/snap-policy');
 const SNAP_ROOT = path.join(CONFIG_DIR, 'snapshots');
 const SNAP_INDEX = path.join(SNAP_ROOT, 'index.json');
-const SNAP_KEEP = 40; // 每项目保留的快照数
+// 2026-12-11 改克制版（回滚实际很少用）：同一项目最多每 30 分钟存一档、只留 3 天、每项目最多 10 档、合计 500MB。
+// 每存一档要把整个项目扫一遍，存得越勤越耗电、越写盘
+const SNAP_KEEP = 10;                  // 每项目保留的快照数上限
+const SNAP_KEEP_DAYS = 3;              // 只留这么多天内的（见 lib/snap-policy.js）
+const SNAP_GAP_MS = 30 * 60 * 1000;    // 同一项目两次存档至少隔这么久（点「回滚」前的安全存档不受限）
+// 2026-11-03：180 个影子仓库攒到 42GB，一半在写作库、下载夹、/private/tmp 这类装着很多项目的大目录上，
+// 而且同一批文件被父子目录各存一遍。下面几条限住存档单位的大小和全部仓库的总量
+const SNAP_MAX_FILES = 20000;          // 一个存档单位最多多少个文件（按 git 忽略规则算）
+const SNAP_MAX_BYTES = 1024 ** 3;      // 最多多大
+const SNAP_BUDGET = 500 * 1024 ** 2;  // 全部影子仓库合计（5GB → 2GB → 500MB）
+const SNAP_IDLE_DAYS = SNAP_KEEP_DAYS; // 这么久没存过档的项目整库删
+const SNAP_DEAD_DAYS = 7;              // 判过「太大」的目录多久后再试
+const SNAP_DEAD_FILE = path.join(SNAP_ROOT, 'dead.json');
 const SNAP_EXCLUDE = [
   'node_modules/', '.git/', 'dist/', 'build/', 'out/', '.next/', '.nuxt/', '.cache/',
   '.venv/', 'venv/', '__pycache__/', 'target/', 'Pods/', 'DerivedData/', '.gradle/',
   '.DS_Store', '*.dmg', '*.iso', '*.mp4', '*.mov', '*.avi', '*.mkv',
 ].join('\n') + '\n';
-const snapThrottle = new Map(); // project → 上次尝试 ms（15s 内不重复扫）
-const snapDead = new Set();     // 本次运行内放弃的目录（太大/超时），别每轮都撞一次
+const snapThrottle = new Map(); // project → 上次尝试 ms（SNAP_GAP_MS 内不重复扫）
+// 放弃的目录（太大/超时）→ 判定时间。落盘：从前只记在内存里，每次重启 FanBox 都对同一个大目录
+// 再 add 25 秒、再留下几百 MB 半截对象（2026-11-03 实测两个大目录各 570MB，零快照）
+const snapDead = new Map((() => {
+  try {
+    const o = JSON.parse(fs.readFileSync(SNAP_DEAD_FILE, 'utf8'));
+    return o && typeof o === 'object' ? Object.entries(o).filter(([, at]) => typeof at === 'number') : [];
+  } catch { return []; }
+})());
+const snapSizeOk = new Map();   // project → 上次通过大小检查的 ms，一小时内不重数
 let snapUsageCache = null;      // { at, data }：du 一遍二十几 GB 要好几秒，60 秒内复用
+function snapIsDead(project) {
+  const at = snapDead.get(project);
+  return !!at && Date.now() - at < SNAP_DEAD_DAYS * DAY;
+}
+let snapDeadWrite = Promise.resolve();
+function snapSetDead(project, dead) {
+  if (dead) snapDead.set(project, Date.now()); else if (!snapDead.delete(project)) return;
+  // 串行写盘，每次写的是写那一刻的完整内容：并发的两次写不会让旧内容盖掉新内容。过期条目顺手丢掉
+  snapDeadWrite = snapDeadWrite.then(async () => {
+    for (const [p, at] of snapDead) if (Date.now() - at >= SNAP_DEAD_DAYS * DAY) snapDead.delete(p);
+    await fsp.mkdir(SNAP_ROOT, { recursive: true });
+    await fsp.writeFile(SNAP_DEAD_FILE, JSON.stringify(Object.fromEntries(snapDead), null, 2));
+  }).catch(() => {});
+}
 // 符号链接归一化：/tmp → /private/tmp 这类别名会让 cwd 和 HOME 字符串对不上、绕过资格守卫
 const snapReal = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
 
@@ -1168,13 +1203,60 @@ function snapGitDir(project) {
   return path.join(SNAP_ROOT, crypto.createHash('sha1').update(project).digest('hex').slice(0, 16));
 }
 // project 传 null = 只碰裸仓库不挂工作区（项目目录可能已经不在了，cwd 落到快照根目录）
-function execSnap(gitDir, project, args, timeout = 10000) {
+function execSnap(gitDir, project, args, timeout = 10000, env) {
   return new Promise((resolve) => {
     execFile('git', ['--git-dir', gitDir, ...(project ? ['--work-tree', project] : []), ...args],
-      { cwd: project || SNAP_ROOT, timeout, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      { cwd: project || SNAP_ROOT, timeout, maxBuffer: 16 * 1024 * 1024, env: env ? { ...process.env, ...env } : undefined }, (err, stdout, stderr) => {
         resolve({ ok: !err, killed: !!(err && err.killed), code: err ? err.code : 0, stdout: stdout || '', stderr: stderr || '' });
       });
   });
+}
+// 索引 hash→项目路径。2026-11-03 起一台机器上的 index.json 被两次并发写撞坏（末尾多出一截），之后
+// 所有读它的地方都当「没有索引」：回滚列表在每个项目都是空的，37 天没人发现；登记补写也因为先解析失败走不到。
+// 现在写一律排队、先写临时文件再改名（读的人永远看不到半截）；读到坏的或丢了，就从各影子仓库
+// 自己记的 core.worktree 重建（hash 对得上才收）并写回
+let snapIndexQueue = Promise.resolve();
+async function snapIndexRebuild() {
+  const idx = {};
+  let names = [];
+  try { names = (await fsp.readdir(SNAP_ROOT)).filter((n) => /^[0-9a-f]{16}$/.test(n)); } catch { return idx; }
+  for (const dir of names) {
+    const w = await execSnap(path.join(SNAP_ROOT, dir), null, ['config', '--get', 'core.worktree']);
+    const p = w.ok ? w.stdout.trim() : '';
+    if (p && path.basename(snapGitDir(p)) === dir) idx[dir] = p;
+  }
+  return idx;
+}
+async function snapIndexLoad() {
+  try {
+    const o = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8'));
+    if (o && typeof o === 'object' && !Array.isArray(o)) return { idx: o, rebuilt: false };
+  } catch { /* 没有或坏了：下面重建 */ }
+  return { idx: await snapIndexRebuild(), rebuilt: true };
+}
+// mutate(idx) 原地改，返回 false 表示没改。返回改完的索引
+function snapIndexUpdate(mutate) {
+  const run = snapIndexQueue.then(async () => {
+    const { idx, rebuilt } = await snapIndexLoad();
+    const changed = mutate ? mutate(idx) !== false : false;
+    if (changed || rebuilt) {
+      await fsp.mkdir(SNAP_ROOT, { recursive: true });
+      const tmp = `${SNAP_INDEX}.${process.pid}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify(idx, null, 2));
+      await fsp.rename(tmp, SNAP_INDEX);
+      if (rebuilt) console.log(`  🔧  回合存档索引已重建：${Object.keys(idx).length} 个项目`);
+    }
+    return idx;
+  });
+  snapIndexQueue = run.catch(() => {});
+  return run;
+}
+async function snapIndexRead() {
+  try {
+    const o = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8'));
+    if (o && typeof o === 'object' && !Array.isArray(o)) return o;
+  } catch { /* 走排队的重建 */ }
+  try { return await snapIndexUpdate(null); } catch { return {}; }
 }
 // 快照资格：拒掉家目录本身、~/Documents 这类一层大目录、Library/废纸篓/.fanbox 自己
 // 传入的 project 必须已经 snapReal 归一化（snapshot() 入口统一做）
@@ -1191,7 +1273,10 @@ function snapEligible(project) {
     const SYS = new Set(['Documents', 'Desktop', 'Downloads', 'Pictures', 'Movies', 'Music', 'Public', 'Applications', 'Library', '.Trash']);
     if (segs.length === 1 && SYS.has(segs[0])) return false;
     if (segs[0] === 'Library' || segs[0] === '.Trash') return false;
+    if (segs[0] === 'Downloads') return false; // 下载夹是收件箱不是项目，整棵不存
   } else if (p.split(path.sep).filter(Boolean).length < 2) return false; // / 下一层（/tmp 等）不收
+  // 临时目录整棵不存（2026-11-03 实测 /private/tmp 一个影子仓库 1.17GB）
+  if (['/tmp', '/private/tmp', '/var', '/private/var'].some((t) => p === t || p.startsWith(t + path.sep))) return false;
   try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
 // 零 tag 且零 commit 的影子仓库里没有任何可恢复内容，只剩失败的 commit 留下的孤立 blob
@@ -1208,10 +1293,88 @@ async function snapReapIfEmpty(gitDir) {
   console.log('  🧹  清掉没有任何快照的影子仓库：' + path.basename(gitDir));
   return true;
 }
-async function snapReapAll() {
+// 只有「父目录在、它不在」才算项目真没了：外接盘没挂上、没权限（EPERM）读不到都不算
+function snapMissing(project) {
+  try { fs.statSync(project); return false; } catch (e) {
+    if (e.code !== 'ENOENT') return false;
+    try { return fs.statSync(path.dirname(project)).isDirectory(); } catch { return false; }
+  }
+}
+// 把一个快照（tag 或 HEAD）改挂到同一棵树、没有父提交的独立提交上，提交时间照旧（列表按它排序）。
+// 旧版快照沿 HEAD 串成链，删掉旧 tag 后旧快照仍被新快照的祖先链挂着，gc 一个字节也收不回来
+async function snapDetach(gitDir, ref) {
+  const r = await execSnap(gitDir, null, ['log', '-1', '--format=%H%n%P%n%T%n%cd%n%B', '--date=raw', ref], 30000);
+  const [id, parents, tree, date, ...msg] = r.stdout.split('\n');
+  if (!r.ok || !parents) return true; // 已经是独立提交（或 HEAD 未诞生）
+  const env = { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: 'FanBox', GIT_COMMITTER_NAME: 'FanBox', GIT_AUTHOR_EMAIL: 'snapshot@fanbox.local', GIT_COMMITTER_EMAIL: 'snapshot@fanbox.local' };
+  const c = await execSnap(gitDir, null, ['commit-tree', tree, '-m', msg.join('\n').trim() || '回合存档'], 30000, env);
+  if (!c.ok) return false;
+  const up = ref === 'HEAD'
+    ? await execSnap(gitDir, null, ['update-ref', 'HEAD', c.stdout.trim(), id])
+    : await execSnap(gitDir, null, ['tag', '-f', ref.replace(/^refs\/tags\//, ''), c.stdout.trim()]);
+  return up.ok;
+}
+// 定期保养（启动时＋每 6 小时）：清空壳、清孤库（项目文件夹已删或改名）、清 30 天没动的项目、
+// 7 天外按天稀疏并真正回收空间，最后超总预算就从最久没用的项目整库删起。
+// 任何一步读不准（git 超时、被锁、读不到项目路径）就跳过这个仓库，绝不据此删库
+let snapMaintaining = false;
+async function snapMaintain() {
+  if (snapMaintaining) return;
+  snapMaintaining = true;
+  try { await snapMaintainOnce(); } finally { snapMaintaining = false; }
+}
+async function snapMaintainOnce() {
   let names = [];
-  try { names = await fsp.readdir(SNAP_ROOT); } catch { return; }
-  for (const n of names) if (/^[0-9a-f]{16}$/.test(n)) await snapReapIfEmpty(path.join(SNAP_ROOT, n));
+  try { names = (await fsp.readdir(SNAP_ROOT)).filter((n) => /^[0-9a-f]{16}$/.test(n)); } catch { return; }
+  const idx = await snapIndexRead();
+  const now = Date.now();
+  const removed = new Set();
+  const drop = async (dir, project, why) => {
+    await fsp.rm(path.join(SNAP_ROOT, dir), { recursive: true, force: true });
+    removed.add(dir);
+    if (project) { snapThrottle.delete(project); snapSizeOk.delete(project); snapSetDead(project, false); }
+    console.log(`  🧹  清掉影子仓库（${why}）：${project || dir}`);
+  };
+  // 索引只在写回前一刻重读，删掉的条目按 removed 摘：保养中途别处新登记的项目不会被这次写回盖掉
+  const writeIndex = () => snapIndexUpdate((cur) => {
+    let changed = false;
+    for (const d of Object.keys(cur)) if (removed.has(d) || !fs.existsSync(path.join(SNAP_ROOT, d, 'HEAD'))) { delete cur[d]; changed = true; }
+    return changed;
+  }).catch(() => {});
+  for (const dir of names) {
+    const gitDir = path.join(SNAP_ROOT, dir);
+    if (await snapReapIfEmpty(gitDir)) { removed.add(dir); continue; }
+    const t = await execSnap(gitDir, null, ['tag', '-l', 's*'], 60000);
+    const tags = t.stdout.split('\n').filter(Boolean);
+    if (!t.ok || !tags.length) continue;
+    let project = idx[dir];
+    if (!project) {
+      const w = await execSnap(gitDir, null, ['config', '--get', 'core.worktree']);
+      if (!w.ok || !w.stdout.trim()) continue;
+      project = w.stdout.trim();
+    }
+    const lastAt = tags.reduce((a, x) => Math.max(a, Number(x.slice(1)) || 0), 0);
+    if (!lastAt) continue;
+    if (now - lastAt > SNAP_IDLE_DAYS * DAY) { await drop(dir, project, `${SNAP_IDLE_DAYS} 天没动`); continue; }
+    // 项目文件夹不在了也先等 7 天：改名又改回来、临时挪走的，快照还在
+    if (snapMissing(project) && now - lastAt > 7 * DAY) { await drop(dir, project, '项目文件夹已不在'); continue; }
+    await execSnap(gitDir, null, ['config', 'core.logAllRefUpdates', 'false']);
+    const thin = snapThin(tags, now, SNAP_KEEP, { fullDays: SNAP_KEEP_DAYS, dailyDays: SNAP_KEEP_DAYS });
+    if (!thin.length) continue;
+    let detached = await snapDetach(gitDir, 'HEAD');
+    for (const x of tags) if (detached && !thin.includes(x)) detached = await snapDetach(gitDir, `refs/tags/${x}`);
+    if (!detached) continue; // 改挂没做完就删 tag 等于白删，下一轮再来
+    await execSnap(gitDir, null, ['tag', '-d', ...thin]);
+    // 不用 --auto：攒不满 6700 个松散对象它从不动手。不用 --prune=now：保养和某轮开工撞上时，
+    // 刚 add 写进去、还没进索引的对象会被当孤儿删掉；一小时前的旧快照对象照样回收。reflog 也会挂住旧提交，一并清
+    await execSnap(gitDir, null, ['-c', 'gc.reflogExpire=now', '-c', 'gc.reflogExpireUnreachable=now', 'gc', '-q', '--prune=1.hour.ago'], 300000);
+  }
+  await writeIndex();
+  snapUsageCache = null;
+  const usage = await snapUsage();
+  for (const r of snapEvict(usage.repos, SNAP_BUDGET, now)) await drop(r.dir, r.project, `存档合计超过 ${Math.round(SNAP_BUDGET / 1024 ** 2)}MB，这个项目最久没用`);
+  await writeIndex();
+  snapUsageCache = null;
 }
 async function snapEnsureRepo(project) {
   const gitDir = snapGitDir(project);
@@ -1221,28 +1384,81 @@ async function snapEnsureRepo(project) {
     const r = await execSnap(gitDir, project, ['init', '-q']);
     if (!r.ok) return null;
     await fsp.writeFile(path.join(gitDir, 'info', 'exclude'), SNAP_EXCLUDE).catch(() => {});
-    // 登记 hash→项目路径，供「文件在哪个影子仓库」反查
-    try {
-      const idx = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8').catch(() => '{}'));
-      idx[path.basename(gitDir)] = project;
-      await fsp.writeFile(SNAP_INDEX, JSON.stringify(idx, null, 2));
-    } catch { /* 索引坏了不挡快照 */ }
+    await execSnap(gitDir, project, ['config', 'core.logAllRefUpdates', 'false']); // reflog 会挂住被删快照的提交
   }
+  // 登记 hash→项目路径，供「文件在哪个影子仓库」反查（列表、回滚都只认它）。每次都核对：
+  // 万一被并发的写回盖掉，下一轮开工就补回来，不会从此「这个目录还没有存档」
+  const key = path.basename(gitDir);
+  await snapIndexUpdate((idx) => {
+    if (idx[key] === project) return false;
+    idx[key] = project;
+  }).catch(() => { /* 写不进索引不挡快照 */ });
   return gitDir;
 }
-// 打一个快照：无变化不建 commit（天然去重），add 超时视为项目太大、本次运行内放弃
-async function snapshot(project, label) {
+// 大小检查：按 git 的忽略规则（项目 .gitignore + SNAP_EXCLUDE）数文件、加大小，超了立刻停，不等全数完。
+// 返回 'ok' / 'big'（超限或 20 秒数不完）/ 'error'（git 报错、起不来——瞬时故障，不当成太大记 7 天）
+function snapSizeCheck(gitDir, project) {
+  return new Promise((resolve) => {
+    const child = spawn('git', ['--git-dir', gitDir, '--work-tree', project, 'ls-files', '-co', '--exclude-standard', '-z'], { cwd: project });
+    let files = 0, bytes = 0, rest = '', done = false;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(timer); child.kill(); resolve(r); } };
+    const timer = setTimeout(() => finish('big'), 20000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      const parts = (rest + chunk).split('\0');
+      rest = parts.pop();
+      for (const rel of parts) {
+        if (++files > SNAP_MAX_FILES) return finish('big');
+        try { bytes += fs.lstatSync(path.join(project, rel)).size; } catch { /* 刚被删 */ }
+        if (bytes > SNAP_MAX_BYTES) return finish('big');
+      }
+    });
+    child.on('error', () => finish('error'));
+    child.on('close', (code) => finish(code === 0 ? 'ok' : 'error'));
+  });
+}
+async function snapHasTags(gitDir) {
+  return !!(await execSnap(gitDir, null, ['tag', '-l', 's*'])).stdout.trim();
+}
+// add 失败后的收尾：索引退回、清掉这轮写进 objects/ 的半截对象（含被杀掉留下的 tmp_obj_*），一个快照都没有就整库删
+async function snapDiscard(gitDir, project) {
+  await execSnap(gitDir, project, ['reset', '-q'], 25000);
+  await execSnap(gitDir, project, ['prune', '--expire=now'], 60000);
+  await snapReapIfEmpty(gitDir);
+}
+// 打一个快照：无变化不建 commit（天然去重）；目录太大（文件数、体积超限或 add 超时）记下来，7 天内不再试。
+// exact：就存这个目录，不往上并；force：回滚前的安全存档——用户点了回滚，不看「太大」记录、不做大小检查
+async function snapshot(project, label, { exact = false, force = false } = {}) {
   project = snapReal(path.normalize(resolvePath(project)).replace(/\/+$/, ''));
   if (!snapEligible(project)) return { ok: false, skipped: 'ineligible' };
-  if (snapDead.has(project)) return { ok: false, skipped: 'dead' };
+  if (!exact) {
+    // 在某个已有存档的项目里面开工：先并进那个存档，不给子目录另建一个，同一批文件不存两遍。
+    // 父目录不合格（旧版留下的大伞目录、临时目录）或已经太大，就退回给这个子目录自己存
+    const parent = await snapResolveProject(project);
+    if (parent && parent !== project && snapEligible(parent) && !snapIsDead(parent) && await snapHasTags(snapGitDir(parent))) {
+      const r = await snapshot(parent, label, { exact: true });
+      if (r.skipped !== 'too-big') return r;
+    }
+  }
+  if (!force && snapIsDead(project)) return { ok: false, skipped: 'dead' };
   const last = snapThrottle.get(project) || 0;
-  if (Date.now() - last < 15000) return { ok: true, skipped: 'throttled' };
+  if (!force && Date.now() - last < SNAP_GAP_MS) return { ok: true, skipped: 'throttled' };
   snapThrottle.set(project, Date.now());
   const gitDir = await snapEnsureRepo(project);
   if (!gitDir) return { ok: false, skipped: 'init-failed' };
+  if (!force && Date.now() - (snapSizeOk.get(project) || 0) > 3600000) {
+    const size = await snapSizeCheck(gitDir, project);
+    if (size !== 'ok') {
+      if (size === 'big') snapSetDead(project, true);
+      await snapReapIfEmpty(gitDir);
+      return { ok: false, skipped: size === 'big' ? 'too-big' : 'size-check-failed' };
+    }
+    snapSizeOk.set(project, Date.now());
+  }
   const add = await execSnap(gitDir, project, ['add', '-A'], 25000);
   if (!add.ok) {
-    if (add.killed) snapDead.add(project); // 超时 = 太大，别再试
+    await snapDiscard(gitDir, project);
+    if (add.killed) snapSetDead(project, true); // 超时 = 太大，7 天内别再试
     return { ok: false, skipped: add.killed ? 'too-big' : 'add-failed' };
   }
   // 「无变化」看索引与 HEAD 的差异（退出码 0 = 无变化，1 = 有变化，其余 = 出错；HEAD 未诞生时也成立），
@@ -1251,24 +1467,31 @@ async function snapshot(project, label) {
   const diff = await execSnap(gitDir, project, ['diff', '--cached', '--quiet'], 25000);
   if (diff.ok) return { ok: true, skipped: 'no-change' };
   if (diff.code !== 1) {
-    if (diff.killed) snapDead.add(project);
+    if (diff.killed) snapSetDead(project, true);
     return { ok: false, skipped: 'diff-failed' };
   }
   const msg = String(label || '回合存档').slice(0, 120);
-  const ci = await execSnap(gitDir, project, [
+  // 每个快照是一个没有父提交的独立提交：从前沿 HEAD 串成链，删掉旧 tag 后旧快照仍被新快照的祖先链挂着，
+  // gc 一个字节也收不回来。回滚、diff、列表只用 tag 和 HEAD，不需要链
+  const tree = await execSnap(gitDir, project, ['write-tree'], 20000);
+  const ci = tree.ok ? await execSnap(gitDir, project, [
     '-c', 'user.name=FanBox', '-c', 'user.email=snapshot@fanbox.local', '-c', 'commit.gpgsign=false',
-    'commit', '-q', '--no-verify', '-m', msg,
-  ], 20000);
+    'commit-tree', tree.stdout.trim(), '-m', msg,
+  ], 20000) : tree;
   if (!ci.ok) {
     // 真失败：索引退回上个快照，再把这轮刚写进 objects/ 的孤立对象清掉（reset 只动索引，对象还在）
     await execSnap(gitDir, project, ['reset', '-q'], 25000);
     await execSnap(gitDir, project, ['prune', '--expire=now'], 60000);
-    if (ci.killed) snapDead.add(project);
+    if (ci.killed) snapSetDead(project, true);
     return { ok: false, skipped: 'commit-failed' };
   }
+  const commit = ci.stdout.trim();
   const tag = `s${Date.now()}`;
-  const tg = await execSnap(gitDir, project, ['tag', tag]);
+  // 先打 tag 再挪 HEAD：tag 没打上（比如撞上保养的 gc 锁）时 HEAD 不动，下一轮还看得到变化、会重新存，
+  // 不会出现「HEAD 已经是它、却没有 tag、列表里永远看不到」
+  const tg = await execSnap(gitDir, project, ['tag', tag, commit]);
   if (!tg.ok) return { ok: false, skipped: 'tag-failed' }; // 列表只认 tag，没打上等于没存
+  await execSnap(gitDir, project, ['update-ref', 'HEAD', commit]);
   // tag 滚动裁剪：超出 SNAP_KEEP 删最旧，gc 交给 git 自己看着办
   const tags = (await execSnap(gitDir, project, ['tag', '-l', 's*'])).stdout.split('\n').filter(Boolean).sort();
   if (tags.length > SNAP_KEEP) {
@@ -1281,8 +1504,7 @@ async function snapshot(project, label) {
 // 占用透视：每个影子仓库多大、几个快照、是否已失效（零 tag = 没有任何可恢复内容）
 async function snapUsage() {
   if (snapUsageCache && Date.now() - snapUsageCache.at < 60000) return snapUsageCache.data;
-  let idx = {};
-  try { idx = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8')); } catch { /* 没索引也能算大小 */ }
+  const idx = await snapIndexRead();
   let names = [];
   try { names = (await fsp.readdir(SNAP_ROOT)).filter((n) => /^[0-9a-f]{16}$/.test(n)); } catch { /* 还没存过档 */ }
   const sizes = {};
@@ -1318,23 +1540,19 @@ async function snapClean({ project, dead }) {
     if (!targets.length) return { ok: false, error: '这个目录还没有存档' };
   } else return { ok: false, error: '缺少参数' };
   let freed = 0;
-  let idx = {};
-  try { idx = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8')); } catch { /* */ }
   for (const r of targets) {
     await fsp.rm(path.join(SNAP_ROOT, r.dir), { recursive: true, force: true });
     freed += r.bytes;
-    delete idx[r.dir];
-    if (r.project) { snapDead.delete(r.project); snapThrottle.delete(r.project); }
+    if (r.project) { snapSetDead(r.project, false); snapThrottle.delete(r.project); snapSizeOk.delete(r.project); }
   }
-  if (targets.length) await fsp.writeFile(SNAP_INDEX, JSON.stringify(idx, null, 2)).catch(() => {});
+  if (targets.length) await snapIndexUpdate((idx) => { for (const r of targets) delete idx[r.dir]; }).catch(() => {});
   snapUsageCache = null;
   return { ok: true, removed: targets.length, freed };
 }
 // 列出某目录的快照：精确命中或该目录在某个已存档项目内（取最长前缀）
 async function snapResolveProject(p) {
   const norm = snapReal(path.normalize(resolvePath(p)).replace(/\/+$/, ''));
-  let idx = {};
-  try { idx = JSON.parse(await fsp.readFile(SNAP_INDEX, 'utf8')); } catch { return null; }
+  const idx = await snapIndexRead();
   let best = null;
   for (const proj of Object.values(idx)) {
     if ((norm === proj || norm.startsWith(proj + path.sep)) && (!best || proj.length > best.length)) {
@@ -1366,7 +1584,7 @@ async function snapRestore(p, hash) {
   const has = await execSnap(gitDir, project, ['cat-file', '-e', `${hash}^{commit}`]);
   if (!has.ok) return { ok: false, error: '找不到这个快照' };
   snapThrottle.delete(project); // 安全存档绝不能被节流吞掉：没备份就 reset 等于毁数据
-  const backup = await snapshot(project, '回滚前自动存档');
+  const backup = await snapshot(project, '回滚前自动存档', { exact: true, force: true });
   // 硬门：只有「这次真的存下了」或「工作区与最新快照完全一致」才允许 reset --hard。
   // 别信 ok 字段——从前 commit 超时也返回 ok，回滚拿它当「已备份」，抹掉的是用户没存过的活
   if (!backup.created) {
@@ -1602,7 +1820,7 @@ async function generateThumb(src, e, size, cacheFile, isImg) {
   } finally { fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {}); }
 }
 // 缩略图缓存按总体积上限做 LRU 裁剪（同一文件改一次就多一个缓存键，不清会无限涨）
-async function pruneThumbs(maxBytes = 400 * 1024 * 1024) {
+async function pruneThumbs(maxBytes = 200 * 1024 * 1024) { // 2026-12-11 由 400MB 收紧：240px 缩略图平均 86KB，200MB 仍能装两千多张
   try {
     const files = await fsp.readdir(THUMB_DIR);
     const stats = (await Promise.all(files.map(async (f) => {
@@ -3045,6 +3263,7 @@ const server = http.createServer(async (req, res) => {
         return sendJSON(res, 200, await cronAction(p.slice('/api/agent/cron/'.length), b));
       }
       if (p === '/api/agent/terminals') return sendJSON(res, 200, await A.list());
+      if (p === '/api/agent/mem') return sendJSON(res, 200, A.mem ? await A.mem() : { ok: false, error: 'old main process' }); // 内存体检，只读
       if (p === '/api/agent/read') return sendJSON(res, 200, await A.read(qp.get('id'), parseInt(qp.get('lines') || '0', 10)));
       if (p === '/api/agent/send' && req.method === 'POST') { const b = await readBody(req); return sendJSON(res, 200, await A.send(b.id, b.text, b)); }
       if (p === '/api/agent/create' && req.method === 'POST') { return sendJSON(res, 200, await A.create(await readBody(req))); }
@@ -3122,7 +3341,9 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log('  🏠  根目录:', HOME);
   console.log('\n  按 Ctrl+C 退出\n');
   pruneThumbs().catch(() => {}); // 启动时裁剪缩略图缓存，防止无限增长
-  snapReapAll().catch(() => {}); // 清掉一个快照都没有的影子仓库（只剩失败 commit 堆下的孤立对象）
+  // 回合存档保养：空壳、孤库、久不动的项目、按天稀疏、总预算。等两分钟再开始：别和启动、会话恢复、agent 续跑抢磁盘
+  setTimeout(() => snapMaintain().catch(() => {}), Number(process.env.FANBOX_SNAP_MAINTAIN_DELAY_MS ?? 120000)).unref();
+  setInterval(() => snapMaintain().catch(() => {}), 6 * 3600 * 1000).unref();
   if (!process.env.FANBOX_NO_OPEN) {
     const opener = PLATFORM === 'darwin' ? 'open' : PLATFORM === 'win32' ? 'start' : 'xdg-open';
     exec(`${opener} ${link}`, () => {});
